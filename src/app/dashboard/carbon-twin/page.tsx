@@ -1,5 +1,25 @@
 'use client'
 
+/**
+ * carbon-twin/page.tsx
+ * The flagship feature of EcoPulse AI.
+ *
+ * Flow:
+ *  1. User fills the 5-section habit form (FORM VIEW)
+ *  2. Form is validated client-side with Zod via React Hook Form
+ *  3. Validated data is POSTed to /api/carbon-twin
+ *  4. Gemini AI returns a CarbonTwinData object
+ *  5. Results are stored in Zustand and displayed (RESULT VIEW)
+ *
+ * The RESULT VIEW renders:
+ *  - Hero banner with reduction % and savings
+ *  - Current You vs Future Green You comparison cards
+ *  - Emission radar and category bar charts (Recharts)
+ *  - Carbon Time Machine — projected CO₂ over 1 year
+ *  - Eco Detective AI insight
+ *  - Ranked AI recommendations
+ */
+
 import { useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
@@ -16,7 +36,9 @@ import {
 } from 'lucide-react'
 import type { UserHabits } from '@/types'
 
-// ─── Schema ───────────────────────────────────────────────────────────────────
+// ─── Zod validation schema ────────────────────────────────────────────────────
+// Client-side validation mirrors the server-side Zod schema in /api/carbon-twin
+// so invalid data is caught before the network request is made.
 const schema = z.object({
   carKmPerWeek:             z.coerce.number().min(0).max(5000),
   carType:                  z.enum(['petrol', 'diesel', 'electric', 'none']),
@@ -36,10 +58,13 @@ const schema = z.object({
 })
 type FormData = z.infer<typeof schema>
 
-// ─── Constants ────────────────────────────────────────────────────────────────
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+/** Maps a 0–100 health score to a traffic-light colour */
 const SCORE_COLOR = (s: number) =>
   s >= 70 ? '#22c55e' : s >= 40 ? '#f59e0b' : '#ef4444'
 
+/** Consistent colour per emission category across all charts */
 const CAT_COLORS: Record<string, string> = {
   transport: '#22c55e',
   energy:    '#3b82f6',
@@ -48,7 +73,9 @@ const CAT_COLORS: Record<string, string> = {
   waste:     '#ec4899',
 }
 
-// ─── Shared inline style helpers (mirrors home page pattern) ─────────────────
+// ─── Shared style objects ─────────────────────────────────────────────────────
+// Defined once and reused to keep JSX concise and changes easy.
+
 const card: React.CSSProperties = {
   backgroundColor: 'var(--card)',
   border: '1px solid var(--card-border)',
@@ -66,6 +93,7 @@ const label: React.CSSProperties = {
   marginBottom: '6px',
 }
 
+/** Returns input border colour red on validation error, normal otherwise */
 const inputStyle = (err = false): React.CSSProperties => ({
   width: '100%',
   border: `1px solid ${err ? '#ef4444' : 'var(--input-border)'}`,
@@ -78,16 +106,24 @@ const inputStyle = (err = false): React.CSSProperties => ({
   boxSizing: 'border-box',
 })
 
-// ─── Score ring ───────────────────────────────────────────────────────────────
+// ─── ScoreRing ────────────────────────────────────────────────────────────────
+/**
+ * SVG circular progress ring that visualises the carbon health score.
+ * Uses strokeDashoffset to fill the ring proportionally to the score.
+ * Rotated -90° so the arc starts from the top.
+ */
 function ScoreRing({ score }: { score: number }) {
-  const r = 48
-  const circ = 2 * Math.PI * r
+  const r     = 48
+  const circ  = 2 * Math.PI * r
   const offset = circ - (score / 100) * circ
-  const color = SCORE_COLOR(score)
+  const color  = SCORE_COLOR(score)
+
   return (
     <div style={{ position: 'relative', width: '120px', height: '120px', flexShrink: 0 }}>
       <svg viewBox="0 0 110 110" style={{ width: '100%', height: '100%', transform: 'rotate(-90deg)' }}>
+        {/* Track ring */}
         <circle cx="55" cy="55" r={r} fill="none" stroke="var(--card-border)" strokeWidth="9" />
+        {/* Progress arc — length controlled by strokeDashoffset */}
         <circle
           cx="55" cy="55" r={r} fill="none"
           stroke={color} strokeWidth="9"
@@ -97,6 +133,7 @@ function ScoreRing({ score }: { score: number }) {
           style={{ transition: 'stroke-dashoffset 1s ease' }}
         />
       </svg>
+      {/* Score label overlaid in the centre */}
       <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' }}>
         <span style={{ fontSize: '26px', fontWeight: 700, color }}>{score}</span>
         <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>/ 100</span>
@@ -105,8 +142,15 @@ function ScoreRing({ score }: { score: number }) {
   )
 }
 
-// ─── Category progress bar ────────────────────────────────────────────────────
-function CatBar({ label: l, value, max, color }: { label: string; value: number; max: number; color: string }) {
+// ─── CatBar ───────────────────────────────────────────────────────────────────
+/**
+ * Horizontal progress bar for a single emission category.
+ * Width is calculated relative to the highest category value (max)
+ * so bars are always comparable within the same twin card.
+ */
+function CatBar({ label: l, value, max, color }: {
+  label: string; value: number; max: number; color: string
+}) {
   const pct = Math.round((value / max) * 100)
   return (
     <div>
@@ -121,16 +165,24 @@ function CatBar({ label: l, value, max, color }: { label: string; value: number;
   )
 }
 
-// ─── Time Machine ─────────────────────────────────────────────────────────────
+// ─── TimeMachine ──────────────────────────────────────────────────────────────
+/**
+ * Carbon Time Machine — projects the user's CO₂ trajectory over 1 year
+ * if they adopt all the green habits recommended by their Green Twin.
+ * Reduction is distributed linearly across the four time points.
+ */
 function TimeMachine({ current, future }: { current: number; future: number }) {
   const reduction = current - future
+
+  // Evenly spaced milestones from now to 1 year
   const data = [
-    { period: 'Now',   co2: Math.round(current) },
-    { period: '1 mo',  co2: Math.round(current - reduction / 12) },
-    { period: '3 mo',  co2: Math.round(current - reduction / 4) },
-    { period: '6 mo',  co2: Math.round(current - reduction / 2) },
-    { period: '1 yr',  co2: Math.round(future) },
+    { period: 'Now',  co2: Math.round(current) },
+    { period: '1 mo', co2: Math.round(current - reduction / 12) },
+    { period: '3 mo', co2: Math.round(current - reduction / 4) },
+    { period: '6 mo', co2: Math.round(current - reduction / 2) },
+    { period: '1 yr', co2: Math.round(future) },
   ]
+
   return (
     <div style={card}>
       <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '4px' }}>
@@ -148,10 +200,10 @@ function TimeMachine({ current, future }: { current: number; future: number }) {
             <YAxis tick={{ fontSize: 11, fill: 'var(--text-muted)' }} />
             <Tooltip
               contentStyle={{ background: 'var(--card)', border: '1px solid var(--card-border)', borderRadius: '10px', fontSize: 12 }}
-            formatter={(value) => [
-  `${Array.isArray(value) ? value[0] : value ?? 0} kg`,
-  'CO₂',
-]}
+              formatter={(value) => [
+                `${Array.isArray(value) ? value[0] : value ?? 0} kg`,
+                'CO₂',
+              ]}
             />
             <Line type="monotone" dataKey="co2" stroke="#22c55e" strokeWidth={2.5}
               dot={{ fill: '#22c55e', r: 4 }} activeDot={{ r: 6 }} />
@@ -162,7 +214,12 @@ function TimeMachine({ current, future }: { current: number; future: number }) {
   )
 }
 
-// ─── Form Field ───────────────────────────────────────────────────────────────
+// ─── Field ────────────────────────────────────────────────────────────────────
+/**
+ * Generic form field that renders a number input, select, or checkbox
+ * depending on the props passed. Integrates directly with React Hook Form
+ * via the register prop and displays Zod validation errors inline.
+ */
 function Field({ label: l, name, type = 'number', options, register, error }: {
   label: string; name: string; type?: string
   options?: { value: string; label: string }[]
@@ -172,29 +229,35 @@ function Field({ label: l, name, type = 'number', options, register, error }: {
     <div>
       <label style={label}>{l}</label>
       {options ? (
+        // Dropdown select
         <select {...register(name)} style={inputStyle(!!error)}>
           {options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
         </select>
       ) : type === 'checkbox' ? (
+        // Checkbox with accessible label wrapper
         <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', marginTop: '4px' }}>
           <input type="checkbox" {...register(name)} style={{ accentColor: '#22c55e', width: '16px', height: '16px' }} />
           <span style={{ fontSize: '14px', color: 'var(--text)' }}>Yes</span>
         </label>
       ) : (
+        // Number / text input
         <input type={type} {...register(name)} style={inputStyle(!!error)} />
       )}
+      {/* Inline validation error */}
       {error && <p style={{ color: '#ef4444', fontSize: '12px', marginTop: '4px' }}>{error}</p>}
     </div>
   )
 }
 
-// ─── Main ─────────────────────────────────────────────────────────────────────
+// ─── Main page component ──────────────────────────────────────────────────────
 export default function CarbonTwinPage() {
   const { setCarbonTwin, carbonTwin } = useStore()
   const [loading, setLoading] = useState(false)
   const [error, setError]     = useState('')
+  // Controls which view is shown: the habit form or the AI results
   const [step, setStep]       = useState<'form' | 'result'>('form')
 
+  // Default values represent a typical urban lifestyle for a useful first run
   const { register, handleSubmit, formState: { errors } } = useForm<FormData>({
     resolver: zodResolver(schema),
     defaultValues: {
@@ -206,6 +269,11 @@ export default function CarbonTwinPage() {
     },
   })
 
+  /**
+   * onSubmit
+   * Reshapes the flat form data into the nested UserHabits structure,
+   * POSTs to /api/carbon-twin, and transitions to the result view on success.
+   */
   async function onSubmit(data: FormData) {
     setLoading(true); setError('')
     try {
@@ -216,24 +284,33 @@ export default function CarbonTwinPage() {
         shopping:  { clothingItemsPerYear: data.clothingItemsPerYear, electronicsPerYear: data.electronicsPerYear, onlineShopping: data.onlineShopping },
         waste:     { recyclingHabits: data.recyclingHabits, compostingEnabled: data.compostingEnabled },
       }
+
       const res = await fetch('/api/carbon-twin', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(habits),
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(habits),
       })
+
       if (!res.ok) throw new Error()
-      setCarbonTwin(await res.json())
+      setCarbonTwin(await res.json()) // store in Zustand + sync to Firestore
       setStep('result')
     } catch {
       setError('Failed to generate your Carbon Twin. Check your Gemini API key and try again.')
-    } finally { setLoading(false) }
+    } finally {
+      setLoading(false)
+    }
   }
 
   // ══════════════════════════════════════════════════════════════════
-  //  RESULT VIEW
+  //  RESULT VIEW — shown after Gemini returns the Carbon Twin data
   // ══════════════════════════════════════════════════════════════════
   if (step === 'result' && carbonTwin) {
     const { currentTwin, greenTwin, recommendations, ecoDetective } = carbonTwin
+
+    // Max category value — used to normalise CatBar widths within each twin card
     const maxCurrent = Math.max(...Object.values(currentTwin.breakdown) as number[])
 
+    // Recharts data — one entry per emission category
     const radarData = Object.entries(currentTwin.breakdown).map(([key, val]) => ({
       category: key.charAt(0).toUpperCase() + key.slice(1),
       current:  Math.round(val as number),
@@ -246,12 +323,13 @@ export default function CarbonTwinPage() {
       Green:   Math.round((greenTwin.breakdown[key] ?? 0) as number),
     }))
 
+    // Percentage footprint reduction the green twin achieves
     const pctReduction = Math.round((greenTwin.potentialReduction / currentTwin.totalCO2) * 100)
 
     return (
       <div style={{ maxWidth: '960px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '20px' }}>
 
-        {/* ── Header ── */}
+        {/* ── Page header with "Update habits" button ── */}
         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
           <div>
             <h1 style={{ fontSize: '24px', fontWeight: 700, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
@@ -271,7 +349,7 @@ export default function CarbonTwinPage() {
           </button>
         </div>
 
-        {/* ── Hero banner ── */}
+        {/* ── Hero banner — top-level CO₂ reduction summary ── */}
         <div style={{ background: 'rgba(34,197,94,0.06)', border: '1px solid rgba(34,197,94,0.2)', borderRadius: '20px', padding: '24px' }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '20px' }}>
             <div>
@@ -284,6 +362,7 @@ export default function CarbonTwinPage() {
                 <strong style={{ color: '#22c55e' }}>{greenTwin.potentialReduction.toLocaleString()} kg CO₂/yr</strong>
               </p>
             </div>
+            {/* Key metric mini-cards */}
             <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
               {[
                 { icon: TrendingDown, value: `${greenTwin.potentialReduction.toLocaleString()} kg`, label: 'CO₂ saved',   color: '#22c55e' },
@@ -300,10 +379,10 @@ export default function CarbonTwinPage() {
           </div>
         </div>
 
-        {/* ── Twin cards ── */}
+        {/* ── Twin comparison cards (Current You vs Future Green You) ── */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '20px' }}>
 
-          {/* Current You */}
+          {/* Current You card */}
           <div style={card}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '20px' }}>
               <div style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: '#f87171' }} />
@@ -331,6 +410,7 @@ export default function CarbonTwinPage() {
               </div>
             </div>
 
+            {/* Category bars — each relative to the highest category */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
               {Object.entries(currentTwin.breakdown).map(([key, val]) => (
                 <CatBar key={key} label={key} value={val as number} max={maxCurrent} color={CAT_COLORS[key] ?? '#888'} />
@@ -338,7 +418,7 @@ export default function CarbonTwinPage() {
             </div>
           </div>
 
-          {/* Future Green You */}
+          {/* Future Green You card */}
           <div style={{ ...card, border: '1px solid rgba(34,197,94,0.3)', boxShadow: '0 0 24px rgba(34,197,94,0.07)' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '20px' }}>
               <div style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: '#4ade80', boxShadow: '0 0 6px #22c55e' }} />
@@ -369,6 +449,7 @@ export default function CarbonTwinPage() {
               </div>
             </div>
 
+            {/* Green category bars — same max as current for direct comparison */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
               {Object.entries(greenTwin.breakdown).map(([key, val]) => (
                 <CatBar key={key} label={key} value={val as number} max={maxCurrent} color="#22c55e" />
@@ -377,7 +458,7 @@ export default function CarbonTwinPage() {
           </div>
         </div>
 
-        {/* ── Charts ── */}
+        {/* ── Recharts — radar and bar side by side ── */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '20px' }}>
           <div style={card}>
             <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--text)', marginBottom: '2px' }}>Emission radar</div>
@@ -411,7 +492,7 @@ export default function CarbonTwinPage() {
           </div>
         </div>
 
-        {/* ── Eco Detective ── */}
+        {/* ── Eco Detective — AI insight on biggest emission source ── */}
         <div style={card}>
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: '14px' }}>
             <div style={{ width: '40px', height: '40px', borderRadius: '12px', background: 'rgba(245,158,11,0.1)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', flexShrink: 0 }}>🔍</div>
@@ -426,10 +507,10 @@ export default function CarbonTwinPage() {
           </div>
         </div>
 
-        {/* ── Time Machine ── */}
+        {/* ── Carbon Time Machine ── */}
         <TimeMachine current={currentTwin.totalCO2} future={greenTwin.totalCO2} />
 
-        {/* ── Recommendations ── */}
+        {/* ── AI Recommendations — ranked action list from Gemini ── */}
         <div style={card}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px' }}>
             <div style={{ fontWeight: 600, fontSize: '15px', color: 'var(--text)' }}>AI Recommendations</div>
@@ -444,6 +525,7 @@ export default function CarbonTwinPage() {
                 onMouseEnter={e => (e.currentTarget.style.backgroundColor = 'var(--input-bg)')}
                 onMouseLeave={e => (e.currentTarget.style.backgroundColor = 'var(--bg-secondary)')}
               >
+                {/* Rank number */}
                 <div style={{ width: '24px', height: '24px', borderRadius: '50%', background: 'rgba(34,197,94,0.15)', color: '#22c55e', fontSize: '12px', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                   {i + 1}
                 </div>
@@ -464,8 +546,10 @@ export default function CarbonTwinPage() {
   }
 
   // ══════════════════════════════════════════════════════════════════
-  //  FORM VIEW
+  //  FORM VIEW — shown before the user generates their Carbon Twin
   // ══════════════════════════════════════════════════════════════════
+
+  // Each section maps to one category of UserHabits
   const sections = [
     {
       emoji: '🚗', title: 'Transportation',
@@ -528,7 +612,7 @@ export default function CarbonTwinPage() {
   return (
     <div style={{ maxWidth: '720px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '20px' }}>
 
-      {/* Header */}
+      {/* Page header */}
       <div>
         <h1 style={{ fontSize: '24px', fontWeight: 700, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
           <Zap size={22} color="#22c55e" /> Build your Carbon Twin
@@ -538,7 +622,7 @@ export default function CarbonTwinPage() {
         </p>
       </div>
 
-      {/* Hint banner — same as home page CTA style */}
+      {/* Instructional hint banner */}
       <div style={{ background: 'rgba(34,197,94,0.05)', border: '1px solid rgba(34,197,94,0.2)', borderRadius: '16px', padding: '16px', display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
         <Leaf size={16} color="#22c55e" style={{ flexShrink: 0, marginTop: '2px' }} />
         <p style={{ fontSize: '14px', color: 'var(--text-muted)', margin: 0 }}>
@@ -547,7 +631,7 @@ export default function CarbonTwinPage() {
         </p>
       </div>
 
-      {/* Form sections */}
+      {/* Habit form — one card per UserHabits category */}
       <form onSubmit={handleSubmit(onSubmit)} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
         {sections.map(section => (
           <div key={section.title} style={card}>
@@ -556,6 +640,7 @@ export default function CarbonTwinPage() {
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '16px' }}>
               {section.fields.map((f: any) => (
+                // Checkboxes span full width; other fields share the grid
                 <div key={f.name} style={f.type === 'checkbox' ? { gridColumn: '1 / -1' } : {}}>
                   <Field
                     label={f.label} name={f.name}
@@ -569,12 +654,14 @@ export default function CarbonTwinPage() {
           </div>
         ))}
 
+        {/* API / network error */}
         {error && (
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: '#ef4444', background: 'rgba(239,68,68,0.08)', border: '1px solid rgba(239,68,68,0.2)', borderRadius: '12px', padding: '12px 16px' }}>
             <AlertCircle size={15} /> {error}
           </div>
         )}
 
+        {/* Submit button — disabled and shows spinner while Gemini is working */}
         <button
           type="submit"
           disabled={loading}
